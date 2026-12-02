@@ -1,0 +1,58 @@
+import crypto from 'crypto';
+
+const globalForRateLimit = globalThis;
+
+if (!globalForRateLimit.__srdRateLimitBuckets) {
+  globalForRateLimit.__srdRateLimitBuckets = new Map();
+}
+
+const buckets = globalForRateLimit.__srdRateLimitBuckets;
+
+export function getClientIp(request) {
+  const forwarded = request.headers.get('x-forwarded-for');
+  if (forwarded) {
+    return forwarded.split(',')[0].trim();
+  }
+  const realIp = request.headers.get('x-real-ip');
+  if (realIp) {
+    return realIp.trim();
+  }
+  return '127.0.0.1';
+}
+
+export function hashClientIp(ip) {
+  const salt = process.env.RATE_LIMIT_SALT || process.env.SESSION_SECRET || 'srd-dev-ip-salt';
+  return crypto.createHash('sha256').update(`${ip}:${salt}`).digest('hex');
+}
+
+export function checkRateLimit(namespace, ip, maxRequests = 15, windowMs = 60_000) {
+  const now = Date.now();
+  const key = `${namespace}:${ip}`;
+  const cutoff = now - windowMs;
+
+  const existing = buckets.get(key) || [];
+  const recent = existing.filter((ts) => ts > cutoff);
+
+  if (recent.length >= maxRequests) {
+    buckets.set(key, recent);
+    const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
+    return { allowed: false, remaining: 0, retryAfterSec };
+  }
+
+  recent.push(now);
+  buckets.set(key, recent);
+
+  if (buckets.size > 5000) {
+    for (const [entryKey, timestamps] of buckets.entries()) {
+      if (timestamps.length === 0 || timestamps[timestamps.length - 1] <= cutoff) {
+        buckets.delete(entryKey);
+      }
+    }
+  }
+
+  return {
+    allowed: true,
+    remaining: Math.max(0, maxRequests - recent.length),
+    retryAfterSec: 0,
+  };
+}
